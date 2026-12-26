@@ -209,7 +209,7 @@ type Migration struct {
 
 // Change it in every new version
 var (
-	version        = "6.12.5"
+	version        = "6.12.6"
 	updatedMessage = ""
 )
 
