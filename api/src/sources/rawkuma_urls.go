@@ -26,14 +26,20 @@ func UpdateRawkumaURLs() error {
 
 	// url is part of the primary key of mangas and chapters, so a row whose new
 	// URL is taken is skipped, like when a source changes its domain.
+	// The slug of a manga comes from its last released chapter if it has one: the old
+	// site redirected renamed mangas, so the manga URL can have a slug that's gone.
 	queries := []string{
 		`
 		WITH moving AS (
 			SELECT DISTINCT ON (new_url) id, new_url
 			FROM (
-				SELECT id, REGEXP_REPLACE(url, '^(https?://[^/]+)/manga/([^/?#]+).*$', '\1/series/\2') AS new_url
-				FROM mangas
-				WHERE source = 'rawkuma' AND url ~ '^https?://[^/]+/manga/[^/?#]+'
+				SELECT m.id, REGEXP_REPLACE(m.url, '^(https?://[^/]+)/.*$', '\1/series/') || COALESCE(
+					SUBSTRING(c.url FROM '^https?://[^/]+/manga/([^/]+)/chapter-'),
+					SUBSTRING(m.url FROM '^https?://[^/]+/manga/([^/?#]+)')
+				) AS new_url
+				FROM mangas m
+				LEFT JOIN chapters c ON c.manga_id = m.id AND c.type = 1
+				WHERE m.source = 'rawkuma' AND m.url ~ '^https?://[^/]+/manga/[^/?#]+'
 			) candidates
 			WHERE NOT EXISTS (SELECT 1 FROM mangas other WHERE other.url = candidates.new_url)
 			ORDER BY new_url, id
