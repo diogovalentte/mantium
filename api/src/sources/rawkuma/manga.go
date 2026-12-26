@@ -1,15 +1,12 @@
 package rawkuma
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
-	"mime/multipart"
-	"net/http"
-	"regexp"
+	"net/url"
 	"strings"
 	"time"
 
-	"github.com/PuerkitoBio/goquery"
 	"github.com/gocolly/colly/v2"
 
 	"github.com/diogovalentte/mantium/api/src/errordefs"
@@ -18,143 +15,135 @@ import (
 	"github.com/diogovalentte/mantium/api/src/util"
 )
 
-// GetMangaMetadata scrapes the manga page and return the manga data
-func (s *Source) GetMangaMetadata(mangaURL, _ string) (*manga.Manga, error) {
+// getPage visits a page and returns the API responses embedded in it.
+// The site redirects the old URLs, like /manga/<slug>/, to the current ones.
+func getPage(pageURL string, errNotFound error) ([]json.RawMessage, error) {
 	c := newCollector()
 
-	errorContext := "error while getting manga metadata"
-
-	mangaReturn := &manga.Manga{}
-	mangaReturn.Source = "rawkuma"
-	mangaReturn.URL = mangaURL
-
-	var sharedErr error
-
-	// manga name
-	c.OnHTML("h1[itemprop='name']", func(e *colly.HTMLElement) {
-		mangaReturn.Name = strings.TrimSpace(e.Text)
+	var responses []json.RawMessage
+	var parseErr error
+	c.OnResponse(func(r *colly.Response) {
+		responses, parseErr = parsePayload(r.Body)
 	})
 
-	// manga cover
-	c.OnHTML("article img.wp-post-image", func(e *colly.HTMLElement) {
-		if mangaReturn.CoverImgURL != "" {
-			return
+	if err := c.Visit(pageURL); err != nil {
+		if err.Error() == "Not Found" {
+			return nil, errNotFound
 		}
-		coverURL := e.Attr("src")
+		return nil, util.AddErrorContext(fmt.Sprintf("error while visiting URL '%s'", pageURL), err)
+	}
 
-		coverImg, resized, err := util.GetImageFromURL(coverURL, 3, 1*time.Second)
+	return responses, parseErr
+}
+
+// getSeries returns a manga and its chapters, the newest first.
+func getSeries(mangaURL string) (*seriesData, []*manga.Chapter, error) {
+	if mangaURL == "" {
+		return nil, nil, errordefs.ErrMangaHasNoIDOrURL
+	}
+
+	responses, err := getPage(mangaURL, errordefs.ErrMangaNotFound)
+	if err != nil {
+		return nil, nil, err
+	}
+	series := findSeries(responses)
+	if series == nil {
+		return nil, nil, errordefs.ErrMangaAttributesNotFound
+	}
+
+	chapters := []*manga.Chapter{}
+	for _, data := range findChapters(responses) {
+		chapter, err := data.toChapter(series.Slug)
+		if err != nil {
+			return nil, nil, util.AddErrorContext(errordefs.ErrChapterAttributesNotFound.Message, err)
+		}
+		chapters = append(chapters, chapter)
+	}
+
+	return series, chapters, nil
+}
+
+// GetMangaMetadata scrapes the manga page and return the manga data
+func (s *Source) GetMangaMetadata(pageURL, _ string) (*manga.Manga, error) {
+	errorContext := "error while getting manga metadata"
+
+	series, chapters, err := getSeries(pageURL)
+	if err != nil {
+		return nil, util.AddErrorContext(errorContext, err)
+	}
+	if len(chapters) == 0 {
+		return nil, util.AddErrorContext(errorContext, errordefs.ErrChapterNotFound)
+	}
+
+	mangaReturn := &manga.Manga{
+		Source:              "rawkuma",
+		URL:                 mangaURL(series.Slug),
+		Name:                strings.TrimSpace(series.Title),
+		InternalID:          series.ID.String(),
+		LastReleasedChapter: chapters[0],
+	}
+
+	if series.CoverURL != "" {
+		coverImg, resized, err := util.GetImageFromURL(series.CoverURL, 3, 1*time.Second)
 		if err == nil {
-			mangaReturn.CoverImgURL = coverURL
+			mangaReturn.CoverImgURL = series.CoverURL
 			mangaReturn.CoverImgResized = resized
 			mangaReturn.CoverImg = coverImg
 		} else {
-			util.LogCoverImageError(mangaURL, coverURL, err)
+			util.LogCoverImageError(pageURL, series.CoverURL, err)
 		}
-	})
-
-	// last released chapter
-	c.OnResponse(func(r *colly.Response) {
-		body := string(r.Body)
-		re := regexp.MustCompile(`wp-admin/admin-ajax\.php\?manga_id=(\d+)(?:&|$)`)
-		HTMLMangaID := re.FindStringSubmatch(body)
-		if len(HTMLMangaID) <= 1 {
-			sharedErr = errordefs.ErrMangaAttributesNotFound
-			return
-		}
-
-		var err error
-		mangaReturn.InternalID = HTMLMangaID[1]
-		mangaReturn.LastReleasedChapter, err = s.GetLastChapterMetadata("", HTMLMangaID[1])
-		if err != nil {
-			sharedErr = err
-			return
-		}
-		mangaReturn.LastReleasedChapter.Type = 1
-	})
-
-	err := c.Visit(mangaURL)
-	if err != nil {
-		if err.Error() == "Not Found" {
-			return nil, util.AddErrorContext(errorContext, errordefs.ErrMangaNotFound)
-		}
-		return nil, util.AddErrorContext(errorContext, util.AddErrorContext("error while visiting manga URL", err))
-	}
-	if sharedErr != nil {
-		return nil, util.AddErrorContext(errorContext, sharedErr)
-	}
-	if mangaReturn.Name == "" {
-		return nil, util.AddErrorContext(errorContext, errordefs.ErrMangaAttributesNotFound)
 	}
 
 	return mangaReturn, nil
 }
 
+// Search searches for a manga by its name, the most viewed first.
 func (s *Source) Search(term string, limit int) ([]*models.MangaSearchResult, error) {
 	errorContext := "error while searching manga"
-	client := newAPIClient()
-	mangaSearchResults := []*models.MangaSearchResult{}
-	pageNumber := 1
-	var mangaCount int
+	results := []*models.MangaSearchResult{}
+	seen := map[string]bool{}
 
-	for mangaCount < limit {
-		searchURL := fmt.Sprintf("%s/wp-admin/admin-ajax.php?action=advanced_search", siteURL.Get())
-
-		var b bytes.Buffer
-		w := multipart.NewWriter(&b)
-		w.WriteField("query", term)
-		w.WriteField("orderby", "popular")
-		w.WriteField("order", "desc")
-		w.WriteField("page", fmt.Sprintf("%d", pageNumber))
-		w.Close()
-
-		resp, err := client.Request(http.MethodPost, searchURL, &b, nil, w.FormDataContentType())
+	for page := 1; len(results) < limit; page++ {
+		query := url.Values{"q": {term}, "sort": {"popular"}, "page": {fmt.Sprint(page)}}
+		responses, err := getPage(siteURL.Get()+"/library?"+query.Encode(), errordefs.ErrMangaNotFound)
 		if err != nil {
-			if util.ErrorContains(err, "non-200 status code -> (404)") {
-				return nil, util.AddErrorContext(errorContext, errordefs.ErrMangaNotFound)
-			}
 			return nil, util.AddErrorContext(errorContext, util.AddErrorContext("error performing search request", err))
 		}
 
-		doc, err := goquery.NewDocumentFromReader(resp.Body)
-		if err != nil {
-			return nil, util.AddErrorContext(errorContext, util.AddErrorContext("error parsing search response body", err))
+		newResults := false
+		for _, series := range findSearchResults(responses) {
+			if len(results) >= limit {
+				break
+			}
+			if seen[series.Slug] {
+				continue
+			}
+			seen[series.Slug] = true
+			newResults = true
+
+			result := &models.MangaSearchResult{
+				Source:     "rawkuma",
+				URL:        mangaURL(series.Slug),
+				Name:       strings.TrimSpace(series.Title),
+				CoverURL:   series.CoverURL,
+				InternalID: series.ID.String(),
+			}
+			if result.CoverURL == "" {
+				result.CoverURL = models.DefaultCoverImgURL
+			}
+			if series.Status != "" {
+				result.Status = strings.ToUpper(series.Status[:1]) + series.Status[1:]
+			}
+			if len(series.LatestChapters) > 0 {
+				result.LastChapter = series.LatestChapters[0].Number.String()
+				result.LastChapterURL = chapterURL(series.Slug, result.LastChapter)
+			}
+			results = append(results, result)
 		}
-
-		doc.Find("div > div > a > img").Each(func(_ int, s *goquery.Selection) {
-			if mangaCount >= limit {
-				return
-			}
-			s = s.Parent().Parent()
-			mangaSearchResult := &models.MangaSearchResult{}
-			mangaSearchResult.Source = "rawkuma"
-			mangaSearchResult.URL = s.Find("a").AttrOr("href", "")
-			mangaSearchResult.Description = s.Find("div > div > p").Text()
-			mangaSearchResult.Name = strings.TrimSpace(s.Find("div > div > div > div > a").Text())
-			mangaSearchResult.CoverURL = s.Find("a > img").AttrOr("src", "")
-			if mangaSearchResult.CoverURL == "" {
-				mangaSearchResult.CoverURL = models.DefaultCoverImgURL
-			}
-
-			mangaSearchResult.LastChapter = strings.TrimPrefix(s.Find("div > div > div > div > span:first-child").Text(), "Chapter ")
-			if mangaSearchResult.LastChapter != "" {
-				mangaSearchResult.LastChapterURL = mangaSearchResult.URL
-			}
-			mangaSearchResult.Status = s.Find("div > div > div > div > span:last-child").First().Text()
-
-			mangaSearchResults = append(mangaSearchResults, mangaSearchResult)
-			mangaCount++
-		})
-
-		buttonCount := 0
-		doc.Find("button polyline").Each(func(_ int, _ *goquery.Selection) {
-			buttonCount++
-		})
-
-		if buttonCount < 2 && pageNumber > 1 {
+		if !newResults {
 			break
 		}
-		pageNumber++
 	}
 
-	return mangaSearchResults, nil
+	return results, nil
 }

@@ -228,6 +228,13 @@ var migrations = []Migration{
 		Up:      turnCustomMangasIntoMultiMangas,
 	},
 	{
+		Version: "6.12.5",
+		Up: func(log *zerolog.Logger) error {
+			log.Info().Msg("Updating the RawKuma URLs to the format of its new site...")
+			return sources.UpdateRawkumaURLs()
+		},
+	},
+	{
 		Version: version,
 		Up: func(_ *zerolog.Logger) error {
 			if updatedMessage != "" {
