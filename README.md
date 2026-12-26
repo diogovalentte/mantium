@@ -22,7 +22,7 @@ Mantium natively supports:
 - [MangaHub](https://mangahub.io): requires [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr), see the [MangaHub notes](#source-specific-notes).
 - [MangaUpdates](https://www.mangaupdates.com/)
 - [RawKuma](https://rawkuma.com/)
-- [KLManga](https://klmanga.tips/)
+- [KLManga](https://klmanga.bond/)
 - [JManga](https://jmanga.locker)
 
 It can also automatically track manga from nearly all sites using the [Custom Manga](#custom-manga) feature.
