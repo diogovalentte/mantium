@@ -8,13 +8,15 @@
 ----- IMPORTS -----
 Html = require("html")
 Http = require("http")
-Json = require("json")
+HttpUtil = require("http_util")
 --- END IMPORTS ---
 
 ----- VARIABLES -----
 Debug = false
 Client = Http.client({ timeout = 20, insecure_ssl = true, debug = Debug })
 Base = "https://rawkuma.net"
+-- The site blocks requests without a browser user agent
+UserAgent = "Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0"
 --- END VARIABLES ---
 
 ----- MAIN -----
@@ -23,21 +25,17 @@ Base = "https://rawkuma.net"
 -- @param query Query to search for
 -- @return Table of tables with the following fields: name, url
 function SearchManga(query)
-    local req_url = Base .. "/wp-admin/admin-ajax.php?action=advanced_search"
-    local request = Http.request("POST", req_url, "query=" .. query .. "&orderBy=popular&order=desc")
-    request:header_set("Content-Type", "application/x-www-form-urlencoded")
-
-    local result = Client:do_request(request)
-    local doc = Html.parse(result.body)
+    local doc = getPage(Base .. "/library?sort=popular&q=" .. HttpUtil.query_escape(query))
 
     local mangas = {}
 
-    doc:find("div > div > a > img"):each(function(i, el)
-        el = el:parent():parent()
-        local name = trim(el:find("div > div > div > div > a"):text())
-        local url = trim(el:find("a"):attr("href"))
-        local manga = { url = url, name = name }
-        mangas[i + 1] = manga
+    -- Each result has links to the manga, one of them with its name, and to its last chapters
+    doc:find("article a[href^='/series/']"):each(function(_, el)
+        local name = trim(el:text())
+        local url = el:attr("href")
+        if name ~= "" and url:match("^/series/[^/]+$") and el:find("img"):attr("src") == "" then
+            mangas[#mangas + 1] = { url = Base .. url, name = name }
+        end
     end)
 
     return mangas
@@ -48,29 +46,16 @@ end
 -- @return Table of tables with the following fields: name, url
 
 function MangaChapters(mangaURL)
-    local request = Http.request("GET", mangaURL)
-    local result = Client:do_request(request)
-    local body = result.body
-
-    -- extract manga ID
-    local mangaInternalID = body:match("wp%-admin/admin%-ajax%.php%?manga_id=(%d+)")
-    if not mangaInternalID then
-        error("manga ID not found in HTML response")
-    end
+    local doc = getPage(mangaURL)
 
     local chapters = {}
 
-    request =
-        Http.request("GET", Base .. "/wp-admin/admin-ajax.php?page=1&action=chapter_list&manga_id=" .. mangaInternalID)
-    result = Client:do_request(request)
-    local doc = Html.parse(result.body)
-
-    doc:find("div#chapter-list > div > a"):each(function(i, el)
-        local name = trim(el:find("span"):text())
+    doc:find("a[href^='/series/']"):each(function(_, el)
         local url = el:attr("href")
-        local chapter = { url = url, name = name }
-
-        chapters[i + 1] = chapter
+        local number = url:match("^/series/[^/]+/chapter/([^/]+)$")
+        if number then
+            chapters[#chapters + 1] = { url = Base .. url, name = "Chapter " .. number }
+        end
     end)
 
     reverseTableInPlace(chapters)
@@ -82,13 +67,11 @@ end
 -- @param chapterURL URL of the chapter
 -- @return Table of tables with the following fields: url, index
 function ChapterPages(chapterURL)
-    local request = Http.request("GET", chapterURL)
-    local result = Client:do_request(request)
-    local doc = Html.parse(result.body)
+    local doc = getPage(chapterURL)
 
     local pages = {}
 
-    doc:find("section > img"):each(function(_, el)
+    doc:find("img.readerPage"):each(function(_, el)
         local url = el:attr("src")
         if not url or url == "" then
             error("could not extract page URL")
@@ -107,6 +90,18 @@ end
 --- END MAIN ---
 
 ----- HELPERS -----
+
+--- Gets a page of the site.
+-- @param url URL of the page
+-- @return Parsed HTML document
+function getPage(url)
+    local request = Http.request("GET", url)
+    request:header_set("User-Agent", UserAgent)
+    local result = Client:do_request(request)
+
+    return Html.parse(result.body)
+end
+
 function trim(s)
     return (s:gsub("^%s*(.-)%s*$", "%1"))
 end
