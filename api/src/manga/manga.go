@@ -1901,8 +1901,8 @@ func GetCustomMangaLastReleasedChapter(s CustomMangaScraping) (*Chapter, error) 
 
 // GetCustomMangaChapters gets the chapters of a custom manga by applying its selectors to every element
 // of the page's chapter list, newest first. The name selector's GetFirst tells the list order: if it's true,
-// the page lists the newest chapter first. Elements whose name doesn't pass the selector's regex are skipped,
-// so a list with other entries, like announcements, still works.
+// the page lists the newest chapter first. Elements whose name doesn't match the selector's regex, like an
+// illustration released between chapters, are named by their whole text, see chapterNames.
 func GetCustomMangaChapters(s CustomMangaScraping) ([]*Chapter, error) {
 	contextError := fmt.Sprintf("error getting custom manga chapters from source with %s", s)
 
@@ -2001,11 +2001,11 @@ func lastReleasedChapterFromPage(page *scrapedPage, mangaURL string, nameSelecto
 // chaptersFromPage applies the selectors to every element of the page's chapter list.
 // The name and URL selectors must match the same number of elements, so the nth URL is the nth chapter's.
 func chaptersFromPage(page *scrapedPage, mangaURL string, nameSelector, URLSelector *HTMLSelector) ([]*Chapter, error) {
-	names, err := page.selectAll(nameSelector, chapterNameField)
+	selections, err := page.selectAll(nameSelector, chapterNameField)
 	if err != nil {
 		return nil, err
 	}
-	if len(names) == 0 {
+	if len(selections) == 0 {
 		return nil, &errordefs.UserError{Message: fmt.Sprintf("%s selector didn't match any element on the page", chapterNameField)}
 	}
 	var URLs []string
@@ -2014,22 +2014,21 @@ func chaptersFromPage(page *scrapedPage, mangaURL string, nameSelector, URLSelec
 		if err != nil {
 			return nil, err
 		}
-		if len(URLs) != len(names) {
-			return nil, &errordefs.UserError{Message: fmt.Sprintf("%s selector matched %d elements and %s selector matched %d, so the chapters list can't tell which URL is of which chapter", chapterNameField, len(names), chapterURLField, len(URLs))}
+		if len(URLs) != len(selections) {
+			return nil, &errordefs.UserError{Message: fmt.Sprintf("%s selector matched %d elements and %s selector matched %d, so the chapters list can't tell which URL is of which chapter", chapterNameField, len(selections), chapterURLField, len(URLs))}
 		}
-		if len(names) > 1 && URLSelector.GetFirst != nameSelector.GetFirst {
+		if len(selections) > 1 && URLSelector.GetFirst != nameSelector.GetFirst {
 			return nil, &errordefs.UserError{Message: fmt.Sprintf("%s and %s selectors match the chapters list, so Newest Chapter Is First must be the same in both", chapterNameField, chapterURLField)}
 		}
 	}
 
+	names, err := chapterNames(selections, nameSelector)
+	if err != nil {
+		return nil, err
+	}
 	chapters := []*Chapter{}
-	var firstErr error
-	for i := range names {
-		chapterName, err := processSelection(names[i], true, nameSelector, chapterNameField)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+	for i, chapterName := range names {
+		if chapterName == "" {
 			continue
 		}
 		chapter := &Chapter{
@@ -2051,14 +2050,69 @@ func chaptersFromPage(page *scrapedPage, mangaURL string, nameSelector, URLSelec
 		}
 		chapters = append(chapters, chapter)
 	}
-	if len(chapters) == 0 {
-		return nil, firstErr
-	}
 	if !nameSelector.GetFirst {
 		slices.Reverse(chapters)
 	}
 
 	return chapters, nil
+}
+
+// maxExtraChapterNameSize is how much of an extra entry's text is used as its chapter.
+// It has to fit the DB column, a varchar(255).
+const maxExtraChapterNameSize = 200
+
+// chapterNames returns the chapter of each text got by the name selector, in the same order.
+// When the regex works for at least one of them, a text it doesn't work for is an extra entry,
+// like an illustration, so its whole text is the chapter. When it works for none, the regex is
+// wrong or the site changed, so the error of the first text is returned.
+// Empty texts have an empty chapter.
+func chapterNames(selections []string, selector *HTMLSelector) ([]string, error) {
+	names := make([]string, len(selections))
+	var firstErr error
+	matched := false
+	for i, selection := range selections {
+		name, err := processSelection(selection, true, selector, chapterNameField)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			names[i] = truncateText(selection, maxExtraChapterNameSize)
+			continue
+		}
+		matched = true
+		names[i] = name
+	}
+	if !matched {
+		return nil, firstErr
+	}
+
+	return names, nil
+}
+
+// lastReleasedChapterName applies the name selector to the page to get the last released chapter's name.
+// It's the same name chapterNames gives to the newest entry.
+func (p *scrapedPage) lastReleasedChapterName(selector *HTMLSelector) (string, error) {
+	name, err := p.selectValue(selector, chapterNameField)
+	if err == nil {
+		return name, nil
+	}
+	selections, selectErr := p.selectAll(selector, chapterNameField)
+	if selectErr != nil || len(selections) == 0 {
+		return "", err
+	}
+	names, namesErr := chapterNames(selections, selector)
+	if namesErr != nil {
+		return "", err
+	}
+	name = names[len(names)-1]
+	if selector.GetFirst {
+		name = names[0]
+	}
+	if name == "" {
+		return "", err
+	}
+
+	return name, nil
 }
 
 // customMangaChapterPlaceholderURL returns the URL of a chapter found only by its name.
@@ -2076,7 +2130,7 @@ func chapterFromPage(page *scrapedPage, nameSelector, URLSelector *HTMLSelector)
 		Type:      1,
 	}
 	if nameSelector != nil {
-		chapterName, err := page.selectValue(nameSelector, chapterNameField)
+		chapterName, err := page.lastReleasedChapterName(nameSelector)
 		if err != nil {
 			return nil, err
 		}
