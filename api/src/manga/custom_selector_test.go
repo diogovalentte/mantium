@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -105,6 +107,14 @@ func TestGetCustomMangaLastReleasedChapter(t *testing.T) {
 			wantURL:     "https://cdn.example.com/reader/chapter-5",
 		},
 		{
+			name:         "newest entry doesn't match the regex but others do, so its whole text is the chapter",
+			path:         "/with-notice",
+			nameSelector: &HTMLSelector{Selector: "css:li > a", Regex: `Chapter (\d+)`, GetFirst: true},
+			urlSelector:  &HTMLSelector{Selector: "css:li > a", Attribute: "href", GetFirst: true},
+			wantChapter:  "Hiatus announcement",
+			wantURL:      server.URL + "/notice",
+		},
+		{
 			name:         "xpath on XML feed",
 			path:         "/feed.xml",
 			nameSelector: &HTMLSelector{Selector: "xpath://item/title", Regex: `Chapter (\d+)`, GetFirst: true},
@@ -142,8 +152,6 @@ func TestGetCustomMangaChapters(t *testing.T) {
 		urlSelector  *HTMLSelector
 		wantChapters []string
 		wantURLs     []string
-		// lastReleasedFails is true when the newest entry isn't a chapter
-		lastReleasedFails bool
 	}{
 		{
 			name:         "newest first in the page",
@@ -168,13 +176,12 @@ func TestGetCustomMangaChapters(t *testing.T) {
 			wantURLs:     []string{"https://example.com/manga/21", "https://example.com/manga/20"},
 		},
 		{
-			name:              "entries that don't pass the regex are skipped",
-			path:              "/with-notice",
-			nameSelector:      &HTMLSelector{Selector: "css:li > a", Regex: `Chapter (\d+)`, GetFirst: true},
-			urlSelector:       &HTMLSelector{Selector: "css:li > a", Attribute: "href", GetFirst: true},
-			wantChapters:      []string{"3", "2", "1"},
-			wantURLs:          []string{server.URL + "/c/3", server.URL + "/c/2", server.URL + "/c/1"},
-			lastReleasedFails: true,
+			name:         "entries that don't match the regex are listed by their whole text",
+			path:         "/with-notice",
+			nameSelector: &HTMLSelector{Selector: "css:li > a", Regex: `Chapter (\d+)`, GetFirst: true},
+			urlSelector:  &HTMLSelector{Selector: "css:li > a", Attribute: "href", GetFirst: true},
+			wantChapters: []string{"Hiatus announcement", "3", "2", "1"},
+			wantURLs:     []string{server.URL + "/notice", server.URL + "/c/3", server.URL + "/c/2", server.URL + "/c/1"},
 		},
 		{
 			name:         "selector that matches only the newest chapter",
@@ -201,14 +208,7 @@ func TestGetCustomMangaChapters(t *testing.T) {
 			}
 
 			// The newest chapter in the list is the one tracked as the last released chapter.
-			// The last released chapter doesn't skip entries, so it fails when the newest one isn't a chapter.
 			lastReleased, err := GetCustomMangaLastReleasedChapter(CustomMangaScraping{URL: server.URL + tt.path, NameSelector: tt.nameSelector, URLSelector: tt.urlSelector})
-			if tt.lastReleasedFails {
-				if err == nil {
-					t.Fatalf("expected the last released chapter to fail, got %q", lastReleased.Chapter)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("unexpected error getting the last released chapter: %v", err)
 			}
@@ -419,6 +419,34 @@ func TestProcessSelectionRegexGroups(t *testing.T) {
 			var userErr *errordefs.UserError
 			if !errors.As(err, &userErr) || userErr.Message != test.userMessage {
 				t.Fatalf("got error %v, want user message %q", err, test.userMessage)
+			}
+		})
+	}
+}
+
+func TestChapterNames(t *testing.T) {
+	selector := &HTMLSelector{Selector: "css:a", Regex: `Chapter (\d+)`}
+	long := strings.Repeat("絵", 300)
+	tests := []struct {
+		name       string
+		selections []string
+		want       []string
+		wantErr    bool
+	}{
+		{name: "all match", selections: []string{"Chapter 2", "Chapter 1"}, want: []string{"2", "1"}},
+		{name: "extra entry, with its whitespace collapsed", selections: []string{"\n  Special\n  Illustration ", "Chapter 1"}, want: []string{"Special Illustration", "1"}},
+		{name: "empty entry has no name", selections: []string{" ", "Chapter 1"}, want: []string{"", "1"}},
+		{name: "long entry fits the DB column", selections: []string{long, "Chapter 1"}, want: []string{strings.Repeat("絵", 200) + "...", "1"}},
+		{name: "no entry matches", selections: []string{"Ch. 2", "Ch. 1"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := chapterNames(tt.selections, selector)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got error %v, want error: %t", err, tt.wantErr)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
 	}
