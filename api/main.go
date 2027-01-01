@@ -209,8 +209,16 @@ type Migration struct {
 
 // Change it in every new version
 var (
-	version        = "6.12.6"
-	updatedMessage = ""
+	version        = "6.13.0"
+	updatedMessage = `# Extra chapters in custom mangas
+Sites sometimes release something between chapters, like an illustration or a special, with a name the chapter regex doesn't match. Until now, that made the custom manga fail to update until the next chapter was released.
+- **Extra chapters are now tracked**: when the newest entry doesn't match the regex but another entry in the page does, Mantium uses its whole text as the chapter, like **Ch. Special Illustration**, and notifies you like any other chapter.
+- **They're also in the chapters list** of the multimanga's **Last Read Chapter** field, so you can mark them as read.
+- **If no entry matches the regex, it's still an error**, as the regex is wrong or the site changed.
+
+**Heads up**
+- **Announcements in the site's chapters list also count as chapters now.** To leave them out, use a more specific selector.
+- This needs a selector that matches the whole chapters list, not only the newest chapter. See [Chapter Selectors](https://github.com/diogovalentte/mantium#chapter-selectors).`
 )
 
 // If the current version in the database is lower than the Version field, the Up function will be executed.
